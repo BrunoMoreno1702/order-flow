@@ -1,0 +1,81 @@
+name: orderflow
+
+x-dotnet-env: &dotnet-env
+  ConnectionStrings__MySql: "Server=mysql;Port=3306;Database=orderflow;User ID=orderflow;Password=orderflow;Connection Timeout=3;Default Command Timeout=10"
+  RabbitMq__Host: rabbitmq
+  RabbitMq__Username: orderflow
+  RabbitMq__Password: orderflow
+  DOTNET_ENVIRONMENT: Production
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: orderflow
+      MYSQL_USER: orderflow
+      MYSQL_PASSWORD: orderflow
+    volumes:
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uorderflow", "-porderflow"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management
+    hostname: rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: orderflow
+      RABBITMQ_DEFAULT_PASS: orderflow
+    ports:
+      - "15672:15672"
+    healthcheck:
+      # O healthcheck roda como root; se o CLI rodar antes do servidor, ele cria o .erlang.cookie
+      # com dono root e o servidor (usuário rabbitmq) não consegue lê-lo. Só chama o CLI depois do cookie existir.
+      test: ["CMD-SHELL", "test -f /var/lib/rabbitmq/.erlang.cookie && rabbitmq-diagnostics -q ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  api:
+    build:
+      context: .
+      dockerfile: src/OrderFlow.Api/Dockerfile
+    environment:
+      <<: *dotnet-env
+      RabbitMq__ClientName: orderflow-api
+    ports:
+      - "8080:8080"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+      dockerfile: src/OrderFlow.Worker/Dockerfile
+    environment:
+      <<: *dotnet-env
+      RabbitMq__ClientName: orderflow-worker
+      QUOTE_FAILURE_MODE: ${QUOTE_FAILURE_MODE:-none}
+      FAKE_LATENCY_MS: ${FAKE_LATENCY_MS:-0}
+    depends_on:
+      mysql:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # Testes unitários, sem .NET SDK local: docker compose run --rm unit-tests
+  unit-tests:
+    image: mcr.microsoft.com/dotnet/sdk:8.0
+    profiles: ["test"]
+    working_dir: /src
+    volumes:
+      - .:/src
+    command: ["dotnet", "test", "tests/OrderFlow.UnitTests/OrderFlow.UnitTests.csproj", "--logger", "console;verbosity=normal"]
