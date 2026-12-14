@@ -2,6 +2,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using OrderFlow.Contracts;
 using OrderFlow.Domain.Orders;
+using OrderFlow.Infrastructure.Observability;
 using OrderFlow.Infrastructure.Persistence;
 
 namespace OrderFlow.Api.Orders;
@@ -16,6 +17,10 @@ public sealed partial class PlaceOrderHandler(OrderRepository orders, TimeProvid
     public const string IdempotencyKeyHeader = "Idempotency-Key";
     public const string ClientIdHeader = "X-Client-Id";
     public const string ReplayedHeader = "Idempotent-Replayed";
+    public const string ClientIdError = "Header is required: 1 to 36 characters among letters, digits, '-' and '_'.";
+
+    public static bool IsValidClientId(string? clientId) =>
+        !string.IsNullOrEmpty(clientId) && ClientIdPattern().IsMatch(clientId);
 
     public async Task<IResult> HandleAsync(
         string? idempotencyKey,
@@ -30,9 +35,9 @@ public sealed partial class PlaceOrderHandler(OrderRepository orders, TimeProvid
             errors[IdempotencyKeyHeader] = ["Header is required: 1 to 64 visible ASCII characters."];
         }
 
-        if (string.IsNullOrEmpty(clientId) || !ClientIdPattern().IsMatch(clientId))
+        if (!IsValidClientId(clientId))
         {
-            errors[ClientIdHeader] = ["Header is required: 1 to 36 characters among letters, digits, '-' and '_'."];
+            errors[ClientIdHeader] = [ClientIdError];
         }
 
         foreach (var (field, messages) in OrderRules.Validate(request?.Ticker, request?.Quantity))
@@ -49,6 +54,8 @@ public sealed partial class PlaceOrderHandler(OrderRepository orders, TimeProvid
         var quantity = OrderRules.Normalize(request.Quantity!.Value);
         var requestHash = IdempotencyHash.Compute(ticker, quantity);
         var correlationId = CorrelationIdMiddleware.Get(httpContext);
+        // O contexto do trace vai junto do evento: o relay publica depois, fora desta requisição.
+        var traceParent = OrderFlowTelemetry.CurrentTraceParent();
         var now = clock.GetUtcNow().UtcDateTime;
 
         var order = Order.CreateNew(Guid.NewGuid(), clientId!, idempotencyKey!, requestHash, ticker, quantity, now);
@@ -64,7 +71,8 @@ public sealed partial class PlaceOrderHandler(OrderRepository orders, TimeProvid
             Topology.OrderCreatedRoutingKey,
             JsonSerializer.Serialize(envelope, ContractJson.Options),
             correlationId,
-            now);
+            now,
+            traceParent);
 
         var result = await orders.InsertWithOutboxAsync(order, outboxMessage, ct);
         if (result == InsertOrderResult.Created)

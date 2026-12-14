@@ -10,6 +10,7 @@ public static class MessagingSetup
         services.Configure<RabbitMqOptions>(configuration.GetSection(RabbitMqOptions.SectionName));
         services.AddSingleton<RabbitMqConnection>();
         services.AddSingleton<RabbitMqPublisher>();
+        services.AddSingleton<DeadLetterReprocessor>();
         return services;
     }
 }

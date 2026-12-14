@@ -1,6 +1,4 @@
-using OrderFlow.Infrastructure.Messaging;
 using OrderFlow.Infrastructure.Observability;
-using OrderFlow.Infrastructure.Persistence;
 using OrderFlow.Infrastructure.Quotes;
 using OrderFlow.Worker;
 using Serilog;
@@ -12,23 +10,27 @@ try
     var builder = Host.CreateApplicationBuilder(args);
 
     builder.Services.AddSerilog();
-    builder.Services.AddSingleton(TimeProvider.System);
-    builder.Services.AddOrderFlowMySql(
-        builder.Configuration.GetConnectionString("MySql")
-        ?? throw new InvalidOperationException("ConnectionStrings:MySql is not configured."));
-    builder.Services.AddOrderFlowRabbitMq(builder.Configuration);
-    builder.Services.AddQuoteProvider(builder.Configuration);
-
-    builder.Services.AddHostedService<OutboxRelay>();
-    builder.Services.AddHostedService<OrderProcessor>();
-    builder.Services.AddHostedService<StuckOrderMonitor>();
+    builder.Services.AddOrderFlowWorker(builder.Configuration);
 
     var host = builder.Build();
-    var fake = host.Services.GetRequiredService<FakeQuoteOptions>();
-    Log.Information(
-        "Worker starting with quote failure mode {quoteFailureMode} and simulated latency {fakeLatencyMs} ms",
-        fake.FailureMode,
-        fake.LatencyMs);
+    if (QuoteProviderSetup.UsesRealProvider(builder.Configuration))
+    {
+        Log.Information("Worker starting with real quotes from {quoteSource}", RealQuoteProvider.SourceName);
+    }
+    else
+    {
+        var fake = host.Services.GetRequiredService<FakeQuoteOptions>();
+        Log.Information(
+            "Worker starting with fake quotes: failure mode {quoteFailureMode}, simulated latency {fakeLatencyMs} ms, BROKEN fixed {brokenTickerFixed}",
+            fake.FailureMode,
+            fake.LatencyMs,
+            fake.BrokenTickerFixed);
+    }
+
+    if (string.Equals(builder.Configuration[WorkerSetup.ProjectorEnabledVariable], "false", StringComparison.OrdinalIgnoreCase))
+    {
+        Log.Warning("Portfolio projector disabled: order.executed events wait in {queue}", OrderFlow.Contracts.Topology.PortfolioProjectionQueue);
+    }
 
     await host.RunAsync();
 }

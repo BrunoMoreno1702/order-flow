@@ -38,6 +38,8 @@ CREATE TABLE IF NOT EXISTS outbox (
     routing_key     VARCHAR(50)   NOT NULL,
     payload         JSON          NOT NULL,
     correlation_id  VARCHAR(64)   NOT NULL,
+    -- Contexto W3C (traceparent) de quem gravou a linha: o relay publica dentro do mesmo trace.
+    trace_parent    VARCHAR(55)   NULL,
     created_at      DATETIME(6)   NOT NULL,
     published_at    DATETIME(6)   NULL,
     attempts        INT           NOT NULL DEFAULT 0,

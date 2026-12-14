@@ -35,4 +35,10 @@ public sealed record OrderResponse(
         order.UpdatedAt);
 }
 
+public sealed record PortfolioResponse(string ClientId, IReadOnlyList<PositionResponse> Positions, DateTime? UpdatedAt);
+
+public sealed record PositionResponse(string Ticker, decimal Quantity, decimal TotalCostBrl);
+
+public sealed record DeadLetterReprocessResponse(int Moved);
+
 public sealed record StuckOrderResponse(Guid Id, string ClientId, string Ticker, decimal Quantity, DateTime CreatedAt, long PendingForSeconds);

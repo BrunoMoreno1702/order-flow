@@ -1,7 +1,9 @@
 using System.Text.Json;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using MySqlConnector;
+using OpenTelemetry;
 using OrderFlow.Infrastructure.Messaging;
+using OrderFlow.Infrastructure.Portfolio;
 
 namespace OrderFlow.Api.Health;
 
@@ -9,6 +11,8 @@ public sealed class MySqlHealthCheck(MySqlDataSource dataSource) : IHealthCheck
 {
     public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
+        // Health checks rodam o tempo todo e não precisam de spans.
+        using var _ = SuppressInstrumentationScope.Begin();
         try
         {
             await using var connection = await dataSource.OpenConnectionAsync(cancellationToken);
@@ -34,6 +38,22 @@ public sealed class RabbitMqHealthCheck(RabbitMqConnection connection) : IHealth
             return conn.IsOpen
                 ? HealthCheckResult.Healthy()
                 : HealthCheckResult.Unhealthy("Connection is closed and recovering.");
+        }
+        catch (Exception ex)
+        {
+            return HealthCheckResult.Unhealthy(ex.Message);
+        }
+    }
+}
+
+public sealed class MongoHealthCheck(PortfolioStore portfolios) : IHealthCheck
+{
+    public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await portfolios.PingAsync(cancellationToken);
+            return HealthCheckResult.Healthy();
         }
         catch (Exception ex)
         {

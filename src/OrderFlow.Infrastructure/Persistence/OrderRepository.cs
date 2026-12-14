@@ -27,7 +27,8 @@ public sealed record OutboxMessage(
     string RoutingKey,
     string Payload,
     string CorrelationId,
-    DateTime CreatedAt);
+    DateTime CreatedAt,
+    string? TraceParent = null);
 
 public sealed record StuckOrder(Guid Id, string ClientId, string Ticker, decimal Quantity, DateTime CreatedAt);
 
@@ -76,22 +77,7 @@ public sealed class OrderRepository(MySqlDataSource dataSource)
                 "SELECT LAST_INSERT_ID();", transaction: transaction, cancellationToken: ct));
             order.AssignId(id);
 
-            await connection.ExecuteAsync(new CommandDefinition(
-                """
-                INSERT INTO outbox (message_id, type, routing_key, payload, correlation_id, created_at, attempts)
-                VALUES (@MessageId, @Type, @RoutingKey, @Payload, @CorrelationId, @CreatedAt, 0);
-                """,
-                new
-                {
-                    MessageId = message.MessageId.ToString(),
-                    message.Type,
-                    message.RoutingKey,
-                    message.Payload,
-                    message.CorrelationId,
-                    message.CreatedAt,
-                },
-                transaction,
-                cancellationToken: ct));
+            await InsertOutboxAsync(connection, transaction, message, ct);
 
             await transaction.CommitAsync(ct);
             return InsertOrderResult.Created;
@@ -124,7 +110,8 @@ public sealed class OrderRepository(MySqlDataSource dataSource)
     }
 
     /// <summary>
-    /// Persiste o estado final e registra a mensagem como processada, na mesma transação.
+    /// Persiste o estado final, registra a mensagem como processada e grava o evento seguinte no outbox
+    /// (order.executed, quando houver), tudo na mesma transação.
     /// O UPDATE só é aplicado se a versão ainda for a que foi lida (concorrência otimista).
     /// </summary>
     public async Task<SaveOutcomeResult> SaveOutcomeAsync(
@@ -133,6 +120,7 @@ public sealed class OrderRepository(MySqlDataSource dataSource)
         Guid messageId,
         string consumer,
         DateTime processedAtUtc,
+        OutboxMessage? followUp,
         CancellationToken ct)
     {
         await using var connection = await dataSource.OpenConnectionAsync(ct);
@@ -188,9 +176,34 @@ public sealed class OrderRepository(MySqlDataSource dataSource)
             return SaveOutcomeResult.DuplicateMessage;
         }
 
+        if (followUp is not null)
+        {
+            await InsertOutboxAsync(connection, transaction, followUp, ct);
+        }
+
         await transaction.CommitAsync(ct);
         return SaveOutcomeResult.Saved;
     }
+
+    private static Task InsertOutboxAsync(
+        MySqlConnection connection, MySqlTransaction transaction, OutboxMessage message, CancellationToken ct) =>
+        connection.ExecuteAsync(new CommandDefinition(
+            """
+            INSERT INTO outbox (message_id, type, routing_key, payload, correlation_id, trace_parent, created_at, attempts)
+            VALUES (@MessageId, @Type, @RoutingKey, @Payload, @CorrelationId, @TraceParent, @CreatedAt, 0);
+            """,
+            new
+            {
+                MessageId = message.MessageId.ToString(),
+                message.Type,
+                message.RoutingKey,
+                message.Payload,
+                message.CorrelationId,
+                message.TraceParent,
+                message.CreatedAt,
+            },
+            transaction,
+            cancellationToken: ct));
 
     public async Task<IReadOnlyList<StuckOrder>> GetStuckAsync(DateTime createdBeforeUtc, int limit, CancellationToken ct)
     {

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.Json;
 using OrderFlow.Contracts;
 using OrderFlow.Domain.Orders;
@@ -24,6 +25,7 @@ namespace OrderFlow.Worker;
 /// - infraestrutura (MySQL ou broker fora durante o processamento): nack com requeue, nada se perde.
 ///
 /// Duplicatas são barradas duas vezes: pela processed_messages (inbox) e pela checagem otimista de versão da ordem.
+/// Uma ordem executada grava o evento order.executed no outbox, na mesma transação, para a projeção da carteira.
 /// </summary>
 public sealed class OrderProcessor(
     RabbitMqConnection rabbit,
@@ -33,68 +35,13 @@ public sealed class OrderProcessor(
     IServiceScopeFactory scopeFactory,
     QuoteFreshnessPolicy freshness,
     TimeProvider clock,
-    ILogger<OrderProcessor> logger) : BackgroundService
+    ILogger<OrderProcessor> logger) : QueueConsumer(rabbit, logger)
 {
     public const string ConsumerName = "order-processor";
 
-    private static readonly TimeSpan SetupRetryDelay = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan RequeueDelay = TimeSpan.FromSeconds(2);
+    protected override string QueueName => Topology.ProcessingQueue;
 
-    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
-    {
-        while (!stoppingToken.IsCancellationRequested)
-        {
-            IChannel? channel = null;
-            try
-            {
-                var connection = await rabbit.GetConnectionAsync(stoppingToken);
-                channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
-                await RabbitMqTopology.DeclareAsync(channel, stoppingToken);
-                await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: Topology.PrefetchCount, global: false, stoppingToken);
-
-                var consumer = new AsyncEventingBasicConsumer(channel);
-                var consumingChannel = channel;
-                consumer.ReceivedAsync += (_, delivery) => HandleDeliveryAsync(consumingChannel, delivery, stoppingToken);
-                await channel.BasicConsumeAsync(Topology.ProcessingQueue, autoAck: false, consumer, stoppingToken);
-
-                logger.LogInformation(
-                    "Consuming {queue} with prefetch {prefetch}", Topology.ProcessingQueue, Topology.PrefetchCount);
-
-                // O automatic recovery restaura o consumidor depois de uma queda do broker. Um canal fechado por
-                // erro de canal com a conexão saudável não se recupera, então ele é recriado.
-                while (!stoppingToken.IsCancellationRequested)
-                {
-                    await Task.Delay(SetupRetryDelay, stoppingToken);
-                    if (channel.IsClosed && connection.IsOpen)
-                    {
-                        logger.LogWarning("Consumer channel closed ({reason}); recreating it", channel.CloseReason?.ReplyText);
-                        break;
-                    }
-                }
-            }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception ex)
-            {
-                logger.LogWarning(
-                    "RabbitMQ unavailable for the consumer, retrying in {retryInSeconds}s: {error}",
-                    SetupRetryDelay.TotalSeconds,
-                    ex.Message);
-                await DelayIgnoringCancellation(SetupRetryDelay, stoppingToken);
-            }
-            finally
-            {
-                if (channel is not null)
-                {
-                    await SafeDisposeAsync(channel);
-                }
-            }
-        }
-    }
-
-    private async Task HandleDeliveryAsync(IChannel channel, BasicDeliverEventArgs delivery, CancellationToken stoppingToken)
+    protected override async Task HandleDeliveryAsync(IChannel channel, BasicDeliverEventArgs delivery, CancellationToken stoppingToken)
     {
         var headers = delivery.BasicProperties.Headers;
         var attempt = Math.Max(1, MessageHeaderReader.GetInt(headers, MessageHeaders.Attempt) ?? 1);
@@ -103,6 +50,10 @@ public sealed class OrderProcessor(
                             ?? Guid.NewGuid().ToString("N");
         var body = delivery.Body.ToArray();
 
+        using var activity = OrderFlowTelemetry.StartProcess(QueueName, headers);
+        activity?.SetTag("orderflow.attempt", attempt);
+        activity?.SetTag("orderflow.correlation_id", correlationId);
+
         using var correlationScope = LogContext.PushProperty(SerilogSetup.CorrelationIdProperty, correlationId);
         using var attemptScope = LogContext.PushProperty("attempt", attempt);
         using var redeliveredScope = LogContext.PushProperty("redelivered", delivery.Redelivered);
@@ -110,12 +61,16 @@ public sealed class OrderProcessor(
         try
         {
             var envelope = ParseEnvelope(body);
-            var messageId = ResolveMessageId(delivery.BasicProperties, headers, envelope);
+            var messageId = ResolveMessageId(delivery.BasicProperties, envelope.MessageId)
+                            ?? throw new PoisonMessageException("Message has no usable message id.");
 
+            activity?.SetTag("messaging.message.id", messageId.ToString());
+            activity?.SetTag("orderflow.order_id", envelope.Payload.OrderId.ToString());
             using var orderScope = LogContext.PushProperty("orderId", envelope.Payload.OrderId);
             using var messageScope = LogContext.PushProperty("messageId", messageId);
 
             var outcome = await ProcessAsync(envelope.Payload, messageId, attempt, correlationId, body, stoppingToken);
+            activity?.SetTag("orderflow.outcome", outcome);
 
             logger.LogInformation(
                 "Order {orderId} processed with outcome {outcome}", envelope.Payload.OrderId, outcome);
@@ -127,6 +82,8 @@ public sealed class OrderProcessor(
         }
         catch (Exception ex) when (FailureClassifier.Classify(ex) == FailureKind.Poison)
         {
+            activity.RecordFailure(ex);
+            activity?.SetTag("orderflow.outcome", "dead_lettered");
             logger.LogError(
                 ex,
                 "Poison message sent to {deadLetterQueue}; outcome {outcome}",
@@ -138,6 +95,8 @@ public sealed class OrderProcessor(
         {
             // O MySQL ou o broker falhou durante o processamento. Nada foi confirmado
             // (ou, se foi, a inbox torna a reentrega inócua), então a mensagem volta para a fila.
+            activity.RecordFailure(ex);
+            activity?.SetTag("orderflow.outcome", "requeued");
             logger.LogWarning(
                 "Infrastructure failure while processing, message requeued in {requeueInSeconds}s; outcome {outcome}: {error}",
                 RequeueDelay.TotalSeconds,
@@ -177,7 +136,7 @@ public sealed class OrderProcessor(
             await using var scope = scopeFactory.CreateAsyncScope();
             var quotes = scope.ServiceProvider.GetRequiredService<IQuoteProvider>();
 
-            var quote = await quotes.GetQuoteAsync(order.Ticker, ct);
+            var quote = await GetQuoteAsync(quotes, order.Ticker, ct);
             now = clock.GetUtcNow().UtcDateTime;
             var age = freshness.AgeOf(quote, now);
 
@@ -232,8 +191,9 @@ public sealed class OrderProcessor(
             order.Reject(RejectionReason.QuoteUnavailable, clock.GetUtcNow().UtcDateTime);
         }
 
+        var processedAt = clock.GetUtcNow().UtcDateTime;
         var result = await orders.SaveOutcomeAsync(
-            order, expectedVersion, messageId, ConsumerName, clock.GetUtcNow().UtcDateTime, ct);
+            order, expectedVersion, messageId, ConsumerName, processedAt, BuildExecutedEvent(order, correlationId, processedAt), ct);
 
         return result switch
         {
@@ -244,6 +204,48 @@ public sealed class OrderProcessor(
             SaveOutcomeResult.DuplicateMessage => "duplicate_message",
             _ => throw new InvalidOperationException($"Unexpected save result {result}."),
         };
+    }
+
+    private static async Task<Quote> GetQuoteAsync(IQuoteProvider quotes, string ticker, CancellationToken ct)
+    {
+        using var activity = OrderFlowTelemetry.Source.StartActivity("quote get", ActivityKind.Internal);
+        activity?.SetTag("orderflow.ticker", ticker);
+        try
+        {
+            var quote = await quotes.GetQuoteAsync(ticker, ct);
+            activity?.SetTag("orderflow.quote_source", quote.Source);
+            return quote;
+        }
+        catch (Exception ex)
+        {
+            activity.RecordFailure(ex);
+            throw;
+        }
+    }
+
+    /// <summary>order.executed para a projeção da carteira; nulo quando a ordem não foi executada.</summary>
+    private static OutboxMessage? BuildExecutedEvent(Order order, string correlationId, DateTime now)
+    {
+        if (order.Status != OrderStatus.Executed)
+        {
+            return null;
+        }
+
+        var envelope = new MessageEnvelope<OrderExecutedPayload>(
+            Guid.NewGuid(),
+            MessageTypes.OrderExecuted,
+            now,
+            correlationId,
+            new OrderExecutedPayload(order.PublicId, order.ClientId, order.Ticker, order.Quantity, order.TotalBrl!.Value, order.UpdatedAt));
+
+        return new OutboxMessage(
+            envelope.MessageId,
+            envelope.Type,
+            Topology.OrderExecutedRoutingKey,
+            JsonSerializer.Serialize(envelope, ContractJson.Options),
+            correlationId,
+            now,
+            OrderFlowTelemetry.CurrentTraceParent());
     }
 
     private static MessageEnvelope<OrderCreatedPayload> ParseEnvelope(byte[] body)
@@ -264,72 +266,5 @@ public sealed class OrderProcessor(
         }
 
         return envelope;
-    }
-
-    private static Guid ResolveMessageId(
-        IReadOnlyBasicProperties properties,
-        IDictionary<string, object?>? headers,
-        MessageEnvelope<OrderCreatedPayload> envelope)
-    {
-        foreach (var candidate in new[] { properties.MessageId, MessageHeaderReader.GetString(headers, MessageHeaders.MessageId) })
-        {
-            if (Guid.TryParse(candidate, out var id))
-            {
-                return id;
-            }
-        }
-
-        return envelope.MessageId != Guid.Empty
-            ? envelope.MessageId
-            : throw new PoisonMessageException("Message has no usable message id.");
-    }
-
-    private async Task TryAckAsync(IChannel channel, ulong deliveryTag)
-    {
-        try
-        {
-            await channel.BasicAckAsync(deliveryTag, multiple: false);
-        }
-        catch (Exception ex)
-        {
-            // O trabalho já foi confirmado; a reentrega que vier depois é absorvida pela inbox.
-            logger.LogWarning("Could not ack delivery {deliveryTag}, it will be redelivered: {error}", deliveryTag, ex.Message);
-        }
-    }
-
-    private async Task TryNackAsync(IChannel channel, ulong deliveryTag, bool requeue)
-    {
-        try
-        {
-            await channel.BasicNackAsync(deliveryTag, multiple: false, requeue);
-        }
-        catch (Exception ex)
-        {
-            // O canal caiu; o broker reentrega a mensagem sem ack de qualquer forma.
-            logger.LogWarning("Could not nack delivery {deliveryTag}: {error}", deliveryTag, ex.Message);
-        }
-    }
-
-    private static async Task DelayIgnoringCancellation(TimeSpan delay, CancellationToken ct)
-    {
-        try
-        {
-            await Task.Delay(delay, ct);
-        }
-        catch (OperationCanceledException)
-        {
-        }
-    }
-
-    private static async Task SafeDisposeAsync(IChannel channel)
-    {
-        try
-        {
-            await channel.DisposeAsync();
-        }
-        catch
-        {
-            // Melhor esforço no desligamento.
-        }
     }
 }

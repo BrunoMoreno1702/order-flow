@@ -12,7 +12,10 @@ public sealed class FakeQuoteHandler(FakeQuoteOptions options, FakeQuoteState st
     /// <summary>Câmbio USD/BRL simulado.</summary>
     public const decimal UsdBrl = 5.4500m;
 
-    /// <summary>Ticker que faz o Fake responder com corpo inválido: um erro inesperado, usado para demonstrar a DLQ.</summary>
+    /// <summary>
+    /// Ticker que faz o Fake responder com corpo inválido: um erro inesperado, usado para demonstrar a DLQ.
+    /// Com FAKE_BROKEN_TICKER_FIXED=true ele responde normalmente, simulando o bug corrigido.
+    /// </summary>
     public const string MalformedResponseTicker = "BROKEN";
 
     private static readonly IReadOnlyDictionary<string, decimal> PricesUsd = new Dictionary<string, decimal>
@@ -56,7 +59,7 @@ public sealed class FakeQuoteHandler(FakeQuoteOptions options, FakeQuoteState st
             return new HttpResponseMessage(HttpStatusCode.NotFound);
         }
 
-        if (ticker == MalformedResponseTicker)
+        if (ticker == MalformedResponseTicker && !options.BrokenTickerFixed)
         {
             return new HttpResponseMessage(HttpStatusCode.OK)
             {

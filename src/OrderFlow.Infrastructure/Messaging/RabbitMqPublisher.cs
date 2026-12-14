@@ -1,6 +1,7 @@
 using Microsoft.Extensions.Logging;
 using OrderFlow.Contracts;
 using OrderFlow.Domain.Processing;
+using OrderFlow.Infrastructure.Observability;
 using RabbitMQ.Client;
 
 namespace OrderFlow.Infrastructure.Messaging;
@@ -13,6 +14,7 @@ public sealed class MessagingUnavailableException(string message, Exception? inn
 /// <summary>
 /// Publica mensagens persistentes em um canal com publisher confirms. Cada publicação espera o confirm do
 /// broker, então, quando a chamada retorna, o broker já tem a mensagem (mandatory=true também faz falhar mensagens sem rota).
+/// O contexto do trace atual vai no header traceparent.
 /// </summary>
 public sealed class RabbitMqPublisher(RabbitMqConnection connection, ILogger<RabbitMqPublisher> logger) : IAsyncDisposable
 {
@@ -30,6 +32,14 @@ public sealed class RabbitMqPublisher(RabbitMqConnection connection, ILogger<Rab
         try
         {
             var channel = await GetChannelAsync(ct);
+            var headers = new Dictionary<string, object?>
+            {
+                [MessageHeaders.MessageId] = message.MessageId.ToString(),
+                [MessageHeaders.CorrelationId] = message.CorrelationId,
+                [MessageHeaders.Attempt] = message.Attempt,
+            };
+            OrderFlowTelemetry.Inject(headers);
+
             var properties = new BasicProperties
             {
                 Persistent = true,
@@ -38,12 +48,7 @@ public sealed class RabbitMqPublisher(RabbitMqConnection connection, ILogger<Rab
                 CorrelationId = message.CorrelationId,
                 Type = message.Type,
                 Timestamp = new AmqpTimestamp(DateTimeOffset.UtcNow.ToUnixTimeSeconds()),
-                Headers = new Dictionary<string, object?>
-                {
-                    [MessageHeaders.MessageId] = message.MessageId.ToString(),
-                    [MessageHeaders.CorrelationId] = message.CorrelationId,
-                    [MessageHeaders.Attempt] = message.Attempt,
-                },
+                Headers = headers,
             };
 
             await channel.BasicPublishAsync(exchange, routingKey, mandatory: true, properties, body, ct);

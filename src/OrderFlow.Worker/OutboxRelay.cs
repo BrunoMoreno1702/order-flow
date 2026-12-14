@@ -1,5 +1,6 @@
 using System.Text;
 using MySqlConnector;
+using OpenTelemetry;
 using OrderFlow.Contracts;
 using OrderFlow.Infrastructure.Messaging;
 using OrderFlow.Infrastructure.Observability;
@@ -13,6 +14,7 @@ namespace OrderFlow.Worker;
 /// As linhas são travadas com FOR UPDATE SKIP LOCKED, então vários relays nunca publicam a mesma linha ao mesmo tempo.
 /// Uma linha só é marcada como publicada depois do confirm do broker. Se o processo morrer entre o confirm
 /// e o commit, a linha é publicada de novo: a entrega é pelo menos uma vez, e o consumidor é idempotente.
+/// Cada publicação abre um span filho do traceparent gravado na linha, então o trace da API continua na fila.
 /// </summary>
 public sealed class OutboxRelay(
     MySqlDataSource dataSource,
@@ -33,7 +35,14 @@ public sealed class OutboxRelay(
         {
             try
             {
-                var published = await RelayBatchAsync(stoppingToken);
+                // O polling roda a cada segundo; sem a supressão, cada consulta viraria um trace solto no dashboard.
+                // Só o span de publicação (dentro do lote) é liberado.
+                int published;
+                using (SuppressInstrumentationScope.Begin())
+                {
+                    published = await RelayBatchAsync(stoppingToken);
+                }
+
                 if (published < BatchSize)
                 {
                     await Task.Delay(PollInterval, stoppingToken);
@@ -72,6 +81,8 @@ public sealed class OutboxRelay(
         foreach (var record in batch)
         {
             using var _ = LogContext.PushProperty(SerilogSetup.CorrelationIdProperty, record.CorrelationId);
+            using var traced = SuppressInstrumentationScope.Begin(false);
+            using var activity = OrderFlowTelemetry.StartPublish(Topology.Exchange, record.RoutingKey, record.MessageId, record.TraceParent);
             try
             {
                 await publisher.PublishAsync(
@@ -89,6 +100,7 @@ public sealed class OutboxRelay(
             }
             catch (MessagingUnavailableException ex)
             {
+                activity.RecordFailure(ex);
                 // Mantém a ordem: para na primeira falha, e o resto do lote espera o próximo ciclo.
                 await outbox.RecordFailedAttemptAsync(connection, transaction, record.Id, ct);
                 failure = ex;

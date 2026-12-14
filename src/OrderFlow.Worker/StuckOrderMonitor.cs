@@ -1,3 +1,4 @@
+using OpenTelemetry;
 using OrderFlow.Domain.Orders;
 using OrderFlow.Infrastructure.Persistence;
 
@@ -17,7 +18,12 @@ public sealed class StuckOrderMonitor(OrderRepository orders, TimeProvider clock
             try
             {
                 var threshold = clock.GetUtcNow().UtcDateTime - OrderRules.StuckOrderThreshold;
-                var count = await orders.CountStuckAsync(threshold, stoppingToken);
+                long count;
+                using (SuppressInstrumentationScope.Begin())
+                {
+                    count = await orders.CountStuckAsync(threshold, stoppingToken);
+                }
+
                 if (count > 0)
                 {
                     logger.LogWarning(

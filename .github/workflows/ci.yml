@@ -1,0 +1,29 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+
+      - name: Restore
+        run: dotnet restore OrderFlow.sln
+
+      - name: Build
+        run: dotnet build OrderFlow.sln -c Release --no-restore
+
+      - name: Unit tests
+        run: dotnet test tests/OrderFlow.UnitTests -c Release --no-build --logger "console;verbosity=normal"
+
+      # O runner já tem Docker: o Testcontainers sobe MySQL, RabbitMQ e Mongo de verdade.
+      - name: Integration tests
+        run: dotnet test tests/OrderFlow.IntegrationTests -c Release --no-build --logger "console;verbosity=normal"

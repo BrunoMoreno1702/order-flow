@@ -12,10 +12,12 @@ public enum FakeQuoteFailureMode
     InternalServerError,
 }
 
-public sealed record FakeQuoteOptions(FakeQuoteFailureMode FailureMode, int LatencyMs)
+/// <param name="BrokenTickerFixed">Simula o deploy da correção: o ticker BROKEN passa a ter cotação válida (cenário 13).</param>
+public sealed record FakeQuoteOptions(FakeQuoteFailureMode FailureMode, int LatencyMs, bool BrokenTickerFixed = false)
 {
     public const string FailureModeVariable = "QUOTE_FAILURE_MODE";
     public const string LatencyVariable = "FAKE_LATENCY_MS";
+    public const string BrokenTickerFixedVariable = "FAKE_BROKEN_TICKER_FIXED";
 
     public static FakeQuoteOptions FromConfiguration(IConfiguration configuration)
     {
@@ -28,7 +30,14 @@ public sealed record FakeQuoteOptions(FakeQuoteFailureMode FailureMode, int Late
             throw new InvalidOperationException($"{LatencyVariable} must be a non-negative integer, got '{latencyText}'.");
         }
 
-        return new FakeQuoteOptions(mode, latency);
+        var fixedText = configuration[BrokenTickerFixedVariable];
+        var brokenFixed = false;
+        if (!string.IsNullOrWhiteSpace(fixedText) && !bool.TryParse(fixedText, out brokenFixed))
+        {
+            throw new InvalidOperationException($"{BrokenTickerFixedVariable} must be true or false, got '{fixedText}'.");
+        }
+
+        return new FakeQuoteOptions(mode, latency, brokenFixed);
     }
 
     public static FakeQuoteFailureMode ParseMode(string? value) => (value?.Trim().ToLowerInvariant()) switch

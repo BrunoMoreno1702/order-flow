@@ -11,6 +11,7 @@ public sealed class OutboxRecord
     public string RoutingKey { get; set; } = string.Empty;
     public string Payload { get; set; } = string.Empty;
     public string CorrelationId { get; set; } = string.Empty;
+    public string? TraceParent { get; set; }
     public int Attempts { get; set; }
 }
 
@@ -25,7 +26,7 @@ public sealed class OutboxStore
     {
         var rows = await connection.QueryAsync<OutboxRecord>(new CommandDefinition(
             """
-            SELECT id, message_id, type, routing_key, payload, correlation_id, attempts
+            SELECT id, message_id, type, routing_key, payload, correlation_id, trace_parent, attempts
               FROM outbox
              WHERE published_at IS NULL
              ORDER BY id

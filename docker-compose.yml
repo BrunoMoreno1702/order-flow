@@ -2,9 +2,11 @@ name: orderflow
 
 x-dotnet-env: &dotnet-env
   ConnectionStrings__MySql: "Server=mysql;Port=3306;Database=orderflow;User ID=orderflow;Password=orderflow;Connection Timeout=3;Default Command Timeout=10"
+  ConnectionStrings__Mongo: "mongodb://mongo:27017"
   RabbitMq__Host: rabbitmq
   RabbitMq__Username: orderflow
   RabbitMq__Password: orderflow
+  OTEL_EXPORTER_OTLP_ENDPOINT: "http://aspire-dashboard:18889"
   DOTNET_ENVIRONMENT: Production
 
 services:
@@ -39,6 +41,23 @@ services:
       timeout: 5s
       retries: 20
 
+  # Read model (CQRS) da carteira.
+  mongo:
+    image: mongo:7.0
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  # Traces via OTLP: abra http://localhost:18888
+  aspire-dashboard:
+    image: mcr.microsoft.com/dotnet/aspire-dashboard:9.5
+    environment:
+      DOTNET_DASHBOARD_UNSECURED_ALLOW_ANONYMOUS: "true"
+    ports:
+      - "18888:18888"
+
   api:
     build:
       context: .
@@ -46,12 +65,15 @@ services:
     environment:
       <<: *dotnet-env
       RabbitMq__ClientName: orderflow-api
+      OTEL_SERVICE_NAME: orderflow-api
     ports:
       - "8080:8080"
     depends_on:
       mysql:
         condition: service_healthy
       rabbitmq:
+        condition: service_healthy
+      mongo:
         condition: service_healthy
     restart: unless-stopped
 
@@ -62,12 +84,20 @@ services:
     environment:
       <<: *dotnet-env
       RabbitMq__ClientName: orderflow-worker
+      OTEL_SERVICE_NAME: orderflow-worker
       QUOTE_FAILURE_MODE: ${QUOTE_FAILURE_MODE:-none}
       FAKE_LATENCY_MS: ${FAKE_LATENCY_MS:-0}
+      FAKE_BROKEN_TICKER_FIXED: ${FAKE_BROKEN_TICKER_FIXED:-false}
+      PORTFOLIO_PROJECTOR_ENABLED: ${PORTFOLIO_PROJECTOR_ENABLED:-true}
+      # Opcionais: com FINNHUB_API_KEY o worker usa Finnhub + AwesomeAPI no lugar do Fake.
+      FINNHUB_API_KEY: ${FINNHUB_API_KEY:-}
+      AWESOMEAPI_API_KEY: ${AWESOMEAPI_API_KEY:-}
     depends_on:
       mysql:
         condition: service_healthy
       rabbitmq:
+        condition: service_healthy
+      mongo:
         condition: service_healthy
     restart: unless-stopped
 
@@ -79,3 +109,18 @@ services:
     volumes:
       - .:/src
     command: ["dotnet", "test", "tests/OrderFlow.UnitTests/OrderFlow.UnitTests.csproj", "--logger", "console;verbosity=normal"]
+
+  # Testes de integração (Testcontainers): docker compose run --rm integration-tests
+  # O container fala com o Docker do host pelo socket e alcança os containers de teste por host.docker.internal.
+  integration-tests:
+    image: mcr.microsoft.com/dotnet/sdk:8.0
+    profiles: ["test"]
+    working_dir: /src
+    volumes:
+      - .:/src
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      TESTCONTAINERS_HOST_OVERRIDE: host.docker.internal
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    command: ["dotnet", "test", "tests/OrderFlow.IntegrationTests/OrderFlow.IntegrationTests.csproj", "--logger", "console;verbosity=normal"]

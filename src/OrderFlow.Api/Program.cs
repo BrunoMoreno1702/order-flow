@@ -5,6 +5,8 @@ using OrderFlow.Api.Orders;
 using OrderFlow.Infrastructure.Messaging;
 using OrderFlow.Infrastructure.Observability;
 using OrderFlow.Infrastructure.Persistence;
+using OpenTelemetry.Trace;
+using OrderFlow.Infrastructure.Portfolio;
 using Serilog;
 using Serilog.Events;
 
@@ -22,12 +24,19 @@ try
     builder.Services.AddOrderFlowMySql(
         builder.Configuration.GetConnectionString("MySql")
         ?? throw new InvalidOperationException("ConnectionStrings:MySql is not configured."));
+    builder.Services.AddOrderFlowMongo(
+        builder.Configuration.GetConnectionString("Mongo")
+        ?? throw new InvalidOperationException("ConnectionStrings:Mongo is not configured."));
     builder.Services.AddOrderFlowRabbitMq(builder.Configuration);
     builder.Services.AddSingleton<PlaceOrderHandler>();
+    builder.Services.AddOrderFlowTracing(builder.Configuration, "orderflow-api", tracing =>
+        tracing.AddAspNetCoreInstrumentation(options =>
+            options.Filter = context => !context.Request.Path.StartsWithSegments("/health")));
 
     builder.Services.AddHealthChecks()
         .AddCheck<MySqlHealthCheck>("mysql", tags: ["ready"])
-        .AddCheck<RabbitMqHealthCheck>("rabbitmq", tags: ["ready"]);
+        .AddCheck<RabbitMqHealthCheck>("rabbitmq", tags: ["ready"])
+        .AddCheck<MongoHealthCheck>("mongo", tags: ["ready"]);
 
     var app = builder.Build();
 
@@ -67,3 +76,6 @@ finally
 {
     await Log.CloseAndFlushAsync();
 }
+
+/// <summary>Exposto para o WebApplicationFactory dos testes de integração.</summary>
+public partial class Program;

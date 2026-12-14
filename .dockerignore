@@ -9,3 +9,5 @@ tests/
 db/
 *.md
 docker-compose.yml
+docs/
+.github/
